@@ -57,6 +57,14 @@ struct PluginOpening {
 }
 
 impl PluginOpening {
+    fn supported(p: &Profile) -> bool {
+        if p.is_classic() {
+            return p.effective_tts_engine() != "none";
+        }
+        // Готовый GPT (Dot) не принимает ни voice.say, ни контекст разговора.
+        p.engine != "chatgpt" || p.chatgpt_dot_id.is_empty()
+    }
+
     fn context(&self, mut instructions: String) -> String {
         // В живом разговоре передаём вопрос как уже произнесённую цитату.
         let quote = serde_json::to_string(&self.text).expect("сериализация строки");
@@ -1821,10 +1829,9 @@ impl Engine {
                         let now = Instant::now();
                         e.st.lock().unwrap().input_at = Some(now);
                         if let Some(session) = &live {
+                            session.dialog().heard_input(now);
                             if e.human_speaking() {
                                 session.dialog().confirmed_speech(now);
-                            } else {
-                                session.dialog().heard_input(now);
                             }
                         }
                     }
@@ -2060,7 +2067,9 @@ impl Engine {
                                         proc_stats.out_rms,
                                         if e.human_speaking() { ", детектор речи" } else { "" }
                                     );
-                                    live.dialog().confirmed_speech(Instant::now());
+                                    let now = Instant::now();
+                                    live.dialog().heard_input(now);
+                                    live.dialog().confirmed_speech(now);
                                     live.speech_onset();
                                 }
                                 // The detector can interrupt playback, but waiting for it
@@ -2786,13 +2795,7 @@ impl Engine {
         if self.talking() { return Err("busy"); }
         let s = self.store.get();
         let p = s.active_profile();
-        // ChatGPT с готовым GPT не принимает контекст, для сторонних движков нет отдельного TTS.
-        if (p.engine == "chatgpt" && !p.chatgpt_dot_id.is_empty())
-            || (p.is_classic() && p.effective_tts_engine() == "none")
-            || (!p.is_classic() && !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()))
-        {
-            return Err("unsupported_profile");
-        }
+        if !PluginOpening::supported(&p) { return Err("unsupported_profile"); }
         if !profile_missing(&self.host, &s, &p).is_empty() { return Err("unavailable"); }
         let opening = PluginOpening { plugin: plugin.into(), text: text.into() };
         self.start_voice_turn("plugin", self.listener.phrase(), 1.0, None, Some(p.id), None, Some(opening))
@@ -3326,10 +3329,13 @@ impl Engine {
     }
 
     /// Кто думает и управляет домом, когда голосовая модель передаёт задачу: модель подписки ChatGPT.
-    fn brain(&self, p: &Profile) -> chatgpt::Brain {
+    fn brain(&self, p: &Profile, opening: Option<&PluginOpening>) -> chatgpt::Brain {
         let (host, tools, p) = (self.host.clone(), self.tools.clone(), p.clone());
+        // Голосовая модель и бэкенд получают контекст независимо друг от друга.
+        let question = opening.map(|o| crate::llm::Turn { role: "assistant", content: o.text.clone() });
         Arc::new(move |task: String| {
             let (host, tools, p) = (host.clone(), tools.clone(), p.clone());
+            let question = question.clone();
             Box::pin(async move {
                 // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
                 let t0 = Instant::now();
@@ -3338,7 +3344,7 @@ impl Engine {
                 });
                 log::info!("бэкенд: контекст и инструменты за {:.2} с", t0.elapsed().as_secs_f64());
                 let instr = format!("{}{ctx}", rules::BACKEND_RULES);
-                chatgpt::ask_codex_with_history_detail(&host, auth?, &p, &instr, &[], &task, Some(&tools), defs).await
+                chatgpt::ask_codex_with_history_detail(&host, auth?, &p, &instr, question.as_slice(), &task, Some(&tools), defs).await
             })
         })
     }
@@ -3426,9 +3432,10 @@ impl Engine {
                 crate::plugin_voice::Open {
                     host: self.host.clone(),
                     plugin: p.engine.clone(),
-                    tools: self.tools.clone(),
+                    tools: Some(self.tools.clone()),
+                    plugin_started: opening.is_some(),
                     journal: self.journal.clone(),
-                    instructions: self.instructions_with_wake(s, p, phrase),
+                    instructions: context(self.instructions_with_wake(s, p, phrase)),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
@@ -3447,7 +3454,7 @@ impl Engine {
                 voice: p.voice.clone(),
                 thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
                 instructions: if dot { String::new() } else { context(self.voice_instructions_with_wake(s, p, phrase)) },
-                brain: (!dot).then(|| self.brain(p)),
+                brain: (!dot).then(|| self.brain(p, opening)),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
                 proxy: Some(self.proxy.clone()),
@@ -4179,6 +4186,9 @@ impl Engine {
             .as_deref()
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
+        if opening.is_some() && (!PluginOpening::supported(&p) || target_profile_id.as_deref() != Some(p.id.as_str())) {
+            return None;
+        }
         if by_word
             && s.counteractivation_enabled
             && self.bio.available()
@@ -4787,7 +4797,7 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
-            if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
+            if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() && x.dialog().can_delegate() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
                 if by_word && checked == 0 && fastcmd::norm_text(&wake_phrase) == "джарвис"
                     && fastcmd::wake_confusion(&text) {
@@ -5465,6 +5475,22 @@ impl Engine {
                     proxy: Some(self.proxy.clone()),
                     allow_failover: true,
                     eleven_fallbacks: Vec::new(),
+                    speaker: None,
+                },
+            )
+        } else if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
+            crate::plugin_voice::PluginVoice::open(
+                &self.rt,
+                crate::plugin_voice::Open {
+                    host: self.host.clone(),
+                    plugin: p.engine.clone(),
+                    tools: None,
+                    plugin_started: false,
+                    journal: Arc::new(Journal::default()),
+                    instructions: instructions.into(),
+                    voice: p.voice.clone(),
+                    model: p.live_model.clone(),
+                    language: "ru".into(),
                     speaker: None,
                 },
             )
@@ -7957,6 +7983,21 @@ mod tests {
             bio,
             raw_mic,
         )
+    }
+
+    #[test]
+    fn plugin_opening_needs_both_speech_and_context() {
+        let mut p = super::Profile { engine: "chatgpt".into(), mode: "live".into(), ..Default::default() };
+        assert!(super::PluginOpening::supported(&p));
+        p.chatgpt_dot_id = "custom".into();
+        assert!(!super::PluginOpening::supported(&p));
+        p.engine = "my-realtime".into();
+        assert!(super::PluginOpening::supported(&p));
+        p.mode = "classic".into();
+        p.tts_engine = "none".into();
+        assert!(!super::PluginOpening::supported(&p));
+        p.tts_engine = "my-tts".into();
+        assert!(super::PluginOpening::supported(&p));
     }
 
     #[test]

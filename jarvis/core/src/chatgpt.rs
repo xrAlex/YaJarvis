@@ -841,6 +841,33 @@ mod tests {
         assert_eq!(choices, super::VOICES);
     }
 
+    #[tokio::test]
+    async fn plugin_dialog_does_not_delegate_the_opening_to_the_backend() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-{}", new_id()));
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
+            plugin_started: true, dot_id: String::new(), speaker: None, host,
+            voice: "cove".into(), thread: Value::Null, instructions: String::new(),
+            brain: Some(Arc::new(|task| Box::pin(async move {
+                assert_eq!(task, "ответ");
+                Ok(BrainReply { text: "понял".into(), close_dialog: false })
+            }))),
+            journal: Arc::new(Journal::default()), memory: None, proxy: None,
+        });
+        // Без сетевого соединения подставляем только обратный вызов голосовой модели.
+        SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+        let ask = |task: &str| brain_request(json!({"id": s.id, "task": task}));
+        s.dialog.confirmed_speech(Instant::now());
+        s.dialog.on_user_final("да");
+        assert_ne!(ask("вопрос").await.unwrap(), "понял");
+        s.dialog.heard_input(Instant::now());
+        assert_eq!(ask("ответ").await.unwrap(), "понял");
+        SESSIONS.lock().unwrap().remove(&s.id);
+        s.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn pre_connect_queue_preserves_quiet_input() {
         let rt = tokio::runtime::Runtime::new().unwrap();

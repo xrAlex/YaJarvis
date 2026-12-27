@@ -56,6 +56,7 @@ const REPLY_WAIT_S: f64 = 8.0;
 struct DState {
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
+    last_mic: Option<Instant>,
     last_speech: Option<Instant>,
     delegations: i32,
     turn: i64,
@@ -148,7 +149,7 @@ impl Dialog {
     }
 
     fn observe_plugin_user(st: &mut DState) {
-        if st.last_input.is_some() && !st.turn_user.trim().is_empty() {
+        if st.last_mic.is_some() && !st.turn_user.trim().is_empty() {
             st.plugin_user_seen = true;
         }
     }
@@ -553,8 +554,7 @@ impl Dialog {
                 .user_end
                 .map(|t| now.saturating_duration_since(t))
                 .unwrap_or(Duration::MAX),
-            has_recent_input: st
-                .last_input
+            has_recent_input: (if self.plugin_opening { st.last_mic } else { st.last_input })
                 .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(15)),
         }
     }
@@ -649,6 +649,8 @@ impl Dialog {
     pub fn heard_input(&self, at: Instant) {
         let mut st = self.st.lock().unwrap();
         st.last_input = Some(at);
+        // Событие speech_started от провайдера само по себе не заменяет звук микрофона.
+        st.last_mic = Some(at);
         Self::observe_plugin_user(&mut st);
     }
 
@@ -657,7 +659,6 @@ impl Dialog {
         let mut st = self.st.lock().unwrap();
         st.last_input = Some(at);
         st.last_speech = Some(at);
-        Self::observe_plugin_user(&mut st);
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -746,7 +747,9 @@ mod tests {
                 .with_plugin_opening(true);
             assert!(!dialog.can_delegate());
             if transcript_first {
+                dialog.confirmed_speech(Instant::now());
                 dialog.on_user("Привет");
+                assert!(!dialog.user_turn_snapshot().has_recent_input);
             } else {
                 dialog.heard_input(Instant::now());
             }
