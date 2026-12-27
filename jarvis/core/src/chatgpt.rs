@@ -850,7 +850,7 @@ mod tests {
             plugin_started: true, dot_id: String::new(), speaker: None, host,
             voice: "cove".into(), thread: Value::Null, instructions: String::new(),
             brain: Some(Arc::new(|task| Box::pin(async move {
-                assert_eq!(task, "ответ");
+                assert_eq!(task.rsplit_once(TASK_MARK).map(|(_, task)| task), Some("ответ"));
                 Ok(BrainReply { text: "понял".into(), close_dialog: false })
             }))),
             journal: Arc::new(Journal::default()), memory: None, proxy: None,

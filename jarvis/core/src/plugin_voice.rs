@@ -358,6 +358,8 @@ async fn opening_session_accepts_audio_but_never_tools() {
     assert_eq!(audio.try_recv().unwrap(), [1, 2]);
     let call = json!({"id":s.id, "name":"play_music", "arguments":{}});
     assert_eq!(on_tool("voice", call).await.unwrap_err(), "Инструменты недоступны в этом разговоре");
+    on_event("voice", json!({"id":s.id, "kind":"error", "value":"stream interrupted"}));
+    assert!(s.last_failure().is_some());
     SESSIONS.lock().unwrap().remove(&s.id);
     s.cancel();
     let _ = std::fs::remove_dir_all(dir);

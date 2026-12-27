@@ -158,6 +158,11 @@ impl Dialog {
         !self.plugin_opening || self.st.lock().unwrap().plugin_user_seen
     }
 
+    /// До первой реплики человека не проигрываем приветствие провайдера.
+    pub fn waiting_for_plugin_input(&self) -> bool {
+        self.plugin_opening && self.st.lock().unwrap().last_mic.is_none()
+    }
+
     /// Realtime может прислать вызов раньше расшифровки. Ждём только
     /// если речь уже была слышна к моменту запроса, не дожидаясь нового хода.
     pub async fn wait_for_plugin_reply(&self, heard: bool) -> bool {
@@ -462,6 +467,7 @@ impl Dialog {
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
         let mut st = self.st.lock().unwrap();
+        if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
         if st.reading_saved_answer { return; }
         if st.turn == 0 {
@@ -482,6 +488,7 @@ impl Dialog {
     /// Модель произнесла слышимый звук: разговор жив; первый звук после реплики — задержка ответа.
     pub fn heard_voice(&self) {
         let mut st = self.st.lock().unwrap();
+        if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
         st.reply_audio = true;
         st.awaiting_tool_reply = false;
@@ -737,6 +744,20 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsolicited_greeting_does_not_answer_a_plugin_question() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test").with_plugin_opening(true);
+        d.on_bot("Добрый день!");
+        d.heard_voice();
+        assert!(d.waiting_for_plugin_input());
+        assert_eq!(d.bot_turn_snapshot().0, 0);
+        d.heard_input(Instant::now());
+        assert!(!d.waiting_for_plugin_input());
+        assert!(!d.can_delegate());
+        d.on_user_final("Да");
+        assert!(d.can_delegate());
+    }
 
     #[test]
     fn plugin_dialog_delegates_only_after_mic_input_and_user_transcript() {

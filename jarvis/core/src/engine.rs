@@ -994,6 +994,15 @@ fn say_cache_key_profile(profile: &Profile) -> Profile {
     key
 }
 
+fn voice_ready_timeout(engine: &str) -> Duration {
+    match engine {
+        "chatgpt" => crate::chatgpt::READY_TIMEOUT,
+        id if !crate::plugin_voice::RESERVED.contains(&id) => crate::plugin_voice::READY_TIMEOUT,
+        "gemini" | "eleven_realtime" => Duration::from_secs(25),
+        _ => Duration::from_secs(12),
+    }
+}
+
 fn valid_say_sample(sample: &voice_preview::Sample, max_ms: u128) -> bool {
     if sample.rate == 0 || sample.pcm.is_empty() {
         return false;
@@ -4125,7 +4134,10 @@ impl Engine {
     fn play_plugin_opening(&self, opening: &PluginOpening, p: &Profile, epoch: u64) -> Option<Instant> {
         let cancelled = || self.speech_generation() != epoch || self.mic.is_muted();
         if cancelled() || self.plugin_dialog_available(&opening.plugin).is_err() { return None; }
-        let sample = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled).ok()?;
+        let Ok(sample) = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled, true) else {
+            if !cancelled() { log::warn!("плагин: не удалось озвучить первую реплику"); }
+            return None;
+        };
         if cancelled() || self.plugin_dialog_available(&opening.plugin).is_err() { return None; }
         {
             self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).ok()?;
@@ -4457,13 +4469,7 @@ impl Engine {
             if self.st.lock().unwrap().aborted {
                 return Err(None);
             }
-            let ready_timeout = match p.engine.as_str() {
-                "chatgpt" => crate::chatgpt::READY_TIMEOUT,
-                id if !crate::plugin_voice::RESERVED.contains(&id) => crate::plugin_voice::READY_TIMEOUT,
-                "gemini" | "eleven_realtime" => Duration::from_secs(25),
-                _ => Duration::from_secs(12),
-            };
-            if let Err(e) = x.ready(ready_timeout) {
+            if let Err(e) = x.ready(voice_ready_timeout(&p.engine)) {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
                 }
@@ -4579,7 +4585,7 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
-                    if !x.dialog().muted() {
+                    if !x.dialog().muted() && !x.dialog().waiting_for_plugin_input() {
                         let is_loud = loud(&pcm);
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
@@ -4998,7 +5004,12 @@ impl Engine {
             let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
-            if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
+            let silent = if x.dialog().waiting_for_plugin_input() {
+                ready_at.elapsed().as_secs_f64() > idle
+            } else {
+                x.dialog().idle(idle)
+            };
+            if single_reply_finished || (!speaking && silent) {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
                 if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
@@ -5008,7 +5019,7 @@ impl Engine {
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
-                if !single_reply_finished && !answered && !user_spoke {
+                if !single_reply_finished && !answered && (!user_spoke || x.dialog().waiting_for_plugin_input()) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
                     if opening.is_none() { self.cancel_listening(); }
                 } else if !single_reply_finished {
@@ -5478,22 +5489,6 @@ impl Engine {
                     speaker: None,
                 },
             )
-        } else if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
-            crate::plugin_voice::PluginVoice::open(
-                &self.rt,
-                crate::plugin_voice::Open {
-                    host: self.host.clone(),
-                    plugin: p.engine.clone(),
-                    tools: None,
-                    plugin_started: false,
-                    journal: Arc::new(Journal::default()),
-                    instructions: instructions.into(),
-                    voice: p.voice.clone(),
-                    model: p.live_model.clone(),
-                    language: "ru".into(),
-                    speaker: None,
-                },
-            )
         } else {
             chatgpt::ChatGptSession::open(
                 &self.rt,
@@ -5662,7 +5657,7 @@ impl Engine {
         if !force && self.cached_ha_phrase(profile, trimmed).is_some() {
             return Ok(true);
         }
-        let sample = self.render_phrase(profile, trimmed, limit, &|| false)?;
+        let sample = self.render_phrase(profile, trimmed, limit, &|| false, false)?;
         let path = self.ha_phrase_cache_path(profile, trimmed)
             .ok_or_else(|| "Недопустимая длина фразы для кеша".to_string())?;
         let dir = path.parent().ok_or_else(|| "Неверный путь кеша".to_string())?;
@@ -5674,7 +5669,7 @@ impl Engine {
     }
 
     fn render_phrase(
-        &self, profile: &Profile, trimmed: &str, limit: Duration, cancelled: &impl Fn() -> bool,
+        &self, profile: &Profile, trimmed: &str, limit: Duration, cancelled: &impl Fn() -> bool, for_dialog: bool,
     ) -> Result<voice_preview::Sample, String> {
         let s = self.store.get();
         if profile.is_classic() && profile.effective_tts_engine() == "none" {
@@ -5685,8 +5680,25 @@ impl Engine {
             return Err(missing);
         }
         const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
-        let sess = self.open_say_session(&s, profile, READ_ALOUD);
-        let ready = sess.ready(Duration::from_secs(12));
+        let sess: Arc<dyn Session> = if for_dialog && !profile.is_classic()
+            && !crate::plugin_voice::RESERVED.contains(&profile.engine.as_str())
+        {
+            crate::plugin_voice::PluginVoice::open(&self.rt, crate::plugin_voice::Open {
+                host: self.host.clone(),
+                plugin: profile.engine.clone(),
+                tools: None,
+                plugin_started: false,
+                journal: Arc::new(Journal::default()),
+                instructions: READ_ALOUD.into(),
+                voice: profile.voice.clone(),
+                model: profile.live_model.clone(),
+                language: "ru".into(),
+                speaker: None,
+            })
+        } else {
+            self.open_say_session(&s, profile, READ_ALOUD)
+        };
+        let ready = sess.ready(if for_dialog { voice_ready_timeout(&profile.engine) } else { Duration::from_secs(12) });
         if let Err(err) = ready {
             sess.close();
             return Err(err);
@@ -5697,6 +5709,10 @@ impl Engine {
         };
         let res = voice_preview::capture_phrase(&*sess, &out, trimmed, limit, cancelled, false);
         sess.close();
+        // Провайдер мог вернуть часть звука и только потом сообщить об ошибке.
+        if for_dialog && sess.last_failure().is_some() {
+            return Err("Голосовой движок не закончил первую реплику".into());
+        }
         let captured = res?;
         let mut trimmed_pcm = trim_recorded_say_pcm(&captured.pcm, captured.rate);
         if trimmed_pcm.is_empty() {
