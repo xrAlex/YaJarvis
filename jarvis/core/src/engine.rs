@@ -101,6 +101,7 @@ struct St {
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
     plugin_initiator: Option<String>,
+    plugin_listen_from: Option<Instant>,
     dialog_profile_id: Option<String>,
     /// Кого звали, если отвечает его запасной.
     asked_profile_id: Option<String>,
@@ -116,6 +117,10 @@ struct St {
 }
 
 impl St {
+    fn skip_plugin_audio(&self, received_at: Instant, saying: bool) -> bool {
+        self.plugin_initiator.is_some() && self.plugin_listen_from.map_or(saying, |at| received_at < at)
+    }
+
     /// Вернуть звук туда, откуда его возьмёт следующий ассистент. `false`: разговор ещё не слышал ничего,
     /// всё лежит в `hold` как было. `None`: повторять нельзя, ассистент уже ответил или действовал.
     fn rewind(&mut self) -> Option<bool> {
@@ -1723,9 +1728,7 @@ impl Engine {
                         let mut st = e.st.lock().unwrap();
                         // Не передавать собственный вопрос и хвост эха даже локальному
                         // распознавателю команд. Аппаратные кнопки работают независимо.
-                        if st.plugin_initiator.is_some() && !st.holding && st.live.is_none()
-                            && e.saying.load(Ordering::Acquire)
-                        {
+                        if st.skip_plugin_audio(raw.received_at, e.saying.load(Ordering::Acquire)) {
                             drop(st);
                             if let Some(c) = e.cmds.get() { c.idle(); }
                             continue;
@@ -2999,6 +3002,7 @@ impl Engine {
             st.busy = true;
             st.cancel_signaled = false;
             st.plugin_initiator = opening.as_ref().map(|o| o.plugin.clone());
+            st.plugin_listen_from = None;
             st.dialog_profile_id = Some(resolved_profile_id.clone());
             st.asked_profile_id = spare.is_some().then(|| asked_profile_id.clone());
             st.keep_replay = has_spare && spare.is_none();
@@ -4146,6 +4150,7 @@ impl Engine {
         st.holding = true;
         st.hold_echo = 0;
         let now = Instant::now();
+        st.plugin_listen_from = Some(now);
         drop(st);
         self.leds.set(Mode::Listening);
         Some(now)
@@ -8083,13 +8088,18 @@ mod tests {
         assert!(e.begin_plugin_reply("talker", epoch).is_none());
         assert!(!e.st.lock().unwrap().holding);
         e.host.set_dialog_start_allowed("talker", true).unwrap();
+        let (_, frames) = e.mic.subscribe(2);
+        e.mic.publish(vec![900, 910]); // эхо осталось в очереди
         let at = e.begin_plugin_reply("talker", epoch).unwrap();
+        e.mic.publish(vec![101, 102]);
         let spy = SpySession::new(at);
         let session: std::sync::Arc<dyn crate::session::Session> = spy.clone();
         {
             let mut st = e.st.lock().unwrap();
             assert!(st.holding && st.ring.is_empty() && st.preroll_clean.is_empty());
-            st.hold.extend([101, 102]);
+            for frame in frames.try_iter() {
+                if !st.skip_plugin_audio(frame.received_at, false) { st.hold.extend_from_slice(&frame); }
+            }
             super::handoff_initial_audio(&mut st, "classic", &[], at, 0, false, &session);
             assert!(st.live.is_some() && !st.holding);
         }

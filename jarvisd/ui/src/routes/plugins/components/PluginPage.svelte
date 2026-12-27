@@ -90,7 +90,7 @@
         <label for="plugin-dialog-start">Начинать голосовой диалог</label>
         <SettingSelect id="plugin-dialog-start" label="Разрешить начинать голосовой диалог"
           value={!!installed.dialog_start_allowed} disabled={changingDialogAccess || (!installed.enabled && !installed.dialog_start_allowed)} onchange={setDialogAccess} />
-        <small>Плагин сможет сам задать вопрос. После него колонка будет ждать ответа без слова активации. Разрешение можно отозвать в любой момент.</small>
+        <small>Плагин сможет сам задать вопрос. Когда загорится индикатор, колонка передаст ваш голосовой ответ выбранному ассистенту без слова активации. Отключение разрешения завершит такой разговор.</small>
       </div>
     {/if}
     {#if plHasUpdate(installed, update)}

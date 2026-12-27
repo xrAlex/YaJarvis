@@ -157,6 +157,18 @@ impl Dialog {
         !self.plugin_opening || self.st.lock().unwrap().plugin_user_seen
     }
 
+    /// Realtime может прислать вызов раньше расшифровки. Ждём только
+    /// если речь уже была слышна к моменту запроса, не дожидаясь нового хода.
+    pub async fn wait_for_plugin_reply(&self, heard: bool) -> bool {
+        if !heard { return false; }
+        for _ in 0..32 {
+            if self.stop_requested() || self.muted() { return false; }
+            if self.can_delegate() { return true; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.can_delegate() && !self.stop_requested() && !self.muted()
+    }
+
     /// Звук, который движок только что отправил модели (16 кГц) — для «Послушать» в журнале.
     pub fn sent_audio(&self, pcm: &[i16]) {
         if pcm.is_empty() {
@@ -753,6 +765,18 @@ mod tests {
         empty.heard_input(Instant::now());
         empty.on_user_final("  ");
         assert!(!empty.can_delegate());
+    }
+
+    #[tokio::test]
+    async fn plugin_tool_waits_for_an_already_heard_reply() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test").with_plugin_opening(true);
+        assert!(!d.wait_for_plugin_reply(false).await);
+        d.heard_input(Instant::now());
+        let (allowed, ()) = tokio::join!(d.wait_for_plugin_reply(true), async {
+            tokio::task::yield_now().await;
+            d.on_user_final("да");
+        });
+        assert!(allowed);
     }
 
     #[test]fn mic_catchup_keeps_soft_speech_and_the_end_of_a_pause(){
