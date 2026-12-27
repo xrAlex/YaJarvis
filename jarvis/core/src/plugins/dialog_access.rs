@@ -1,40 +1,35 @@
-//! User consent for a plugin to start a voice session.
-use super::Host;
+//! Разрешение плагину первым начать разговор. Хранится отдельно от настроек самого плагина.
+use super::{Host, Manifest};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DialogStartRequest {
+pub struct Request {
     pub allowed: bool,
 }
 
+fn declared(m: &Manifest) -> bool {
+    (m.kind == "lua" || (m.kind == "rust" && m.api == 2))
+        && m.permissions.iter().any(|p| p == "dialog.start")
+}
+
 impl Host {
-    /// A manifest declaration alone never grants microphone access.
+    /// Проверяем и право в манифесте, и согласие владельца колонки.
     pub fn dialog_start_allowed(&self, id: &str) -> bool {
         let g = self.inner.lock().unwrap();
-        let Some(plugin) = g.plugins.get(id) else { return false };
-        let m = &plugin.manifest;
-        (m.kind == "lua" || (m.kind == "rust" && m.api == 2))
-            && m.permissions.iter().any(|p| p == "dialog.start")
+        g.plugins.get(id).is_some_and(|p| declared(&p.manifest))
             && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_start_allowed)
     }
 
     pub fn set_dialog_start_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
-        let plugin = g.plugins.get(id).ok_or("Нет такого плагина")?;
-        let m = &plugin.manifest;
-        let supported = m.kind == "lua" || (m.kind == "rust" && m.api == 2);
-        let declared = m.permissions.iter().any(|p| p == "dialog.start");
-        let enabled = g.state.get(id).is_some_and(|s| s.enabled && !s.removed);
-        if allowed && !(supported && declared && enabled) {
+        let plugin = g.plugins.get(id).ok_or("Плагин удалён")?;
+        let mut state = g.state.get(id).cloned().ok_or("Нет состояния плагина")?;
+        if allowed && (!declared(&plugin.manifest) || !state.enabled || state.removed) {
             return Err("Включите плагин с разрешением dialog.start".into());
         }
-        let mut states = g.state.clone();
-        states.get_mut(id).ok_or("Нет состояния плагина")?.dialog_start_allowed = allowed;
-        let bytes = serde_json::to_vec_pretty(&states).map_err(|e| e.to_string())?;
-        crate::settings::write_atomic(&self.state_path(), &bytes, 0o600).map_err(|e| e.to_string())?;
-        g.state = states;
-        Ok(())
+        state.dialog_start_allowed = allowed;
+        self.save_voice_access(&mut g, id, state)
     }
 }
 

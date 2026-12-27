@@ -243,8 +243,7 @@ impl Host {
 }
 
 impl Host {
-    /// Initiate a conversation only with the owner's current grant. The text is
-    /// data for the first spoken turn, never a plugin-supplied instruction.
+    /// Общая для Lua и Rust проверка разрешения и первой реплики.
     pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>) -> Value {
         if !self.dialog_start_allowed(id) {
             return json!({"ok": false, "reason": "permission_denied"});

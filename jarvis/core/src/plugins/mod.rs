@@ -742,6 +742,7 @@ pub struct Hooks {
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Начать разговор с первой реплики плагина (id, текст). При отказе вернуть причину.
     pub dialog_start: Box<dyn Fn(&str, &str) -> Result<(), &'static str> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,

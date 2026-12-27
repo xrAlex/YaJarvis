@@ -141,7 +141,7 @@ impl Dialog {
         }
     }
 
-    /// Plugin-started conversations cannot delegate until the user has spoken.
+    /// Если первым заговорил плагин, поручения модели ждут ответа человека.
     pub fn with_plugin_opening(mut self, plugin_opening: bool) -> Self {
         self.plugin_opening = plugin_opening;
         self

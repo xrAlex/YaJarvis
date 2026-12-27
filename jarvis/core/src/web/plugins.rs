@@ -235,7 +235,7 @@ pub async fn wake_access(State(app): State<App>, Path(id): Path<String>,
 }
 
 pub async fn dialog_start_access(State(app): State<App>, Path(id): Path<String>,
-    Json(req): Json<crate::plugins::dialog_access::DialogStartRequest>) -> Response {
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.set_dialog_start_allowed(&id, req.allowed) {
         Ok(()) => {
