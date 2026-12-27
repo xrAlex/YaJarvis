@@ -228,6 +228,15 @@ pub async fn wake_access(State(app): State<App>, Path(id): Path<String>,
     }
 }
 
+pub async fn dialog_start_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::DialogStartRequest>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_start_allowed(&id, req.allowed) {
+        Ok(()) => ok(),
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

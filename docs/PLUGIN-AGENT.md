@@ -108,7 +108,7 @@
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime` (`realtime` — только Rust с `api: 2`, `0.11.2+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog` — права обратных вызовов.
+- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, после `0.11.7` — `dialog.start`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start` — права обратных вызовов.
 - `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
   - точный хост: `api.example.com`, `[::1]` (регистр не важен);
   - origin: `https://api.example.com:8443` (схема + хост + порт, без пути);
@@ -184,7 +184,7 @@
   - `jarvis.random(min, max)` - криптографически стойкое целое в `[min, max]`.
 - По правам в `permissions`:
   - `"events"`: подписка на события жизненного цикла диалога через экспорт `on_event(ev)` (лимит 500 мс CPU / 3 с wall). Таблица `ev`: `{ type, ts, profile, engine, ... }`:
-    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"`, опц. `prob`)
+    - `"dialog.listening"` (`source`: `"слово"|"кнопка в настройках"|"ready"|"after_reply"|"interrupt"|"resume"|"plugin"`, опц. `prob`)
     - `"dialog.thinking"` (опц. `text`)
     - `"dialog.speaking_start"`
     - `"dialog.speaking_end"` (`interrupted`: boolean)
@@ -195,6 +195,12 @@
     - `jarvis.dialog.close()` -> `true|false`: ассистент договорит текущий ответ, и разговор закроется. `false` — разговора сейчас нет.
     - `jarvis.dialog.close({ now = true })`: закрыть сразу, ответ обрывается.
     - `jarvis.dialog.active()` -> `true|false`: идёт ли разговор.
+  - `"dialog.start"` (после `0.11.7`): запросить начало голосового разговора с активным профилем. Пользователь должен отдельно разрешить запуск в панели плагина. Право `dialog` для этого не требуется.
+    - `jarvis.dialog.start("Как прошёл день?")` -> `{ ok = true }` при принятии запроса или `{ ok = false, reason = "..." }` при отказе. Текст первой реплики должен содержать от 1 до 600 символов после удаления пробелов по краям.
+    - `ok = true` означает, что запрос принят асинхронно. Дождитесь `dialog.listening` с `source = "plugin"` (нужны права на события диалога), если хотите узнать о переходе к прослушиванию. Не вызывайте `say` отдельно. Расписание и частоту обращений выбирает плагин.
+    - Возможные отказы — `invalid_text` (пустой или слишком длинный текст), `permission_denied` (нет согласия), `muted`, `do_not_disturb`, `busy`, `unavailable` (например, нет потока с микрофона), `unsupported_profile` (отключена озвучка, сторонний realtime-движок или ChatGPT с готовым GPT без передачи контекста).
+    - Используйте короткий вопрос. Ядро синтезирует реплику в памяти (до 20 секунд звука), воспроизводит её и только затем принимает ответ без слова активации. Модель получает реплику как цитату в контексте текущего разговора. При ошибке синтеза или воспроизведения прослушивание не начинается. При молчании действует тайм-аут активного профиля.
+    - Ядро произносит реплику и ожидает ответ без слова активации. При молчании разговор завершается штатно. События доступны с правом `events`, включая `dialog.listening` с `source = "plugin"`. Плагин не получает доступ к аудиопотоку.
   - `"ask"`: `jarvis.ask(text, { speak = false })` -> `{ ok = true, answer = "..." }` или `{ ok = false, error = "..." }` (таймаут 95 с, продлевает wall-clock плагина; также открывает `transcribe`).
   - `"transcribe"`: `jarvis.transcribe(audio_b64, { format = "ogg", language = "ru" })` -> `{ ok = true, text = "..." }` или `{ ok = false, error = "..." }` (таймаут 90 с).
   - `"storage"`: `jarvis.store.get(key)` / `jarvis.store.set(key, val)` (`nil` удаляет; ключ 1..256 байт; всего <= 256 КБ; файл `plugins-data/<id>.json` переживает обновление).
@@ -351,6 +357,7 @@ strip = true
   - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
   - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
   - `host.call("dialog.close", json!({"now": false}), dur)` и `host.call("dialog.active", json!({}), dur)` -> `true|false` (право `dialog`, `0.11.6+`);
+  - `host.call("dialog.start", json!({"text": "Как прошёл день?"}), dur)` -> `{ "ok": true }` или `{ "ok": false, "reason": "..." }` (отдельное право `dialog.start`, после `0.11.7`, требуется согласие в панели);
   - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
 - **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).
   - Ядро -> плагин:
