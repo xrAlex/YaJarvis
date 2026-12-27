@@ -109,6 +109,8 @@ struct St {
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
     plugin_initiator: Option<String>,
+    // Можно отменить подключение, но в отличие от live сюда не идёт микрофон.
+    plugin_synthesis: Option<Arc<dyn Session>>,
     plugin_listen_from: Option<Instant>,
     dialog_profile_id: Option<String>,
     /// Кого звали, если отвечает его запасной.
@@ -125,6 +127,10 @@ struct St {
 }
 
 impl St {
+    fn take_session(&mut self) -> Option<Arc<dyn Session>> {
+        self.live.take().or_else(|| self.plugin_synthesis.take())
+    }
+
     fn skip_plugin_audio(&self, received_at: Instant, saying: bool) -> bool {
         self.plugin_initiator.is_some() && self.plugin_listen_from.map_or(saying, |at| received_at < at)
     }
@@ -2821,7 +2827,7 @@ impl Engine {
             st.hold.clear();
             st.hold_clean.clear();
             self.speech_epoch.fetch_add(1, Ordering::SeqCst);
-            st.live.take()
+            st.take_session()
         };
         if let Some(session) = session {
             session.dialog().mute();
@@ -3090,7 +3096,8 @@ impl Engine {
                     fn drop(&mut self) {
                         if !self.completed {
                             self.engine.player.stop(true);
-                            if let Some(l) = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).live.take() {
+                            let session = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).take_session();
+                            if let Some(l) = session {
                                 l.close();
                             }
                             {
@@ -4752,7 +4759,8 @@ impl Engine {
                 close(&sess);
                 return None;
             }
-            let working = x.dialog().delegations() > 0;
+            let waiting_for_reply = x.dialog().waiting_for_plugin_input();
+            let working = !waiting_for_reply && x.dialog().delegations() > 0;
             if working && !was_working && !speaking {
                 if self.leds.phase() == Mode::Listening {
                     self.leds.set(Mode::Thinking);
@@ -4769,7 +4777,7 @@ impl Engine {
             if !speaking {
                 self.leds.keep_alive();
             }
-            if session_stuck_silent(
+            if !waiting_for_reply && session_stuck_silent(
                 by_word,
                 answered,
                 speaking,
@@ -4996,15 +5004,15 @@ impl Engine {
                 }
             }
             let reply_complete = x.dialog().is_turn_complete() && x.dialog().user_turns() > 0;
-            if p.single_reply && (reply_complete || x.dialog().responding_to_user()) {
+            if !waiting_for_reply && p.single_reply && (reply_complete || x.dialog().responding_to_user()) {
                 x.dialog().block_followups();
             }
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
-            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+            let single_reply_finished = !waiting_for_reply && p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
-            let silent = if x.dialog().waiting_for_plugin_input() {
+            let silent = if waiting_for_reply {
                 ready_at.elapsed().as_secs_f64() > idle
             } else {
                 x.dialog().idle(idle)
@@ -5019,7 +5027,7 @@ impl Engine {
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
-                if !single_reply_finished && !answered && (!user_spoke || x.dialog().waiting_for_plugin_input()) {
+                if !single_reply_finished && !answered && (!user_spoke || waiting_for_reply) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
                     if opening.is_none() { self.cancel_listening(); }
                 } else if !single_reply_finished {
@@ -5698,17 +5706,24 @@ impl Engine {
         } else {
             self.open_say_session(&s, profile, READ_ALOUD)
         };
-        let ready = sess.ready(if for_dialog { voice_ready_timeout(&profile.engine) } else { Duration::from_secs(12) });
-        if let Err(err) = ready {
-            sess.close();
-            return Err(err);
+        if for_dialog {
+            let mut st = self.st.lock().unwrap();
+            if st.aborted || cancelled() {
+                drop(st);
+                sess.close();
+                return Err(INTERRUPTED.into());
+            }
+            st.plugin_synthesis = Some(sess.clone());
         }
-        let Some(out) = sess.take_audio() else {
+        let timeout = if for_dialog { voice_ready_timeout(&profile.engine) } else { Duration::from_secs(12) };
+        let res = sess.ready(timeout).and_then(|()| {
+            let out = sess.take_audio().ok_or("Голосовой движок не открыл аудио")?;
+            voice_preview::capture_phrase(&*sess, &out, trimmed, limit, cancelled, false)
+        });
+        // При отмене сессию забрал и закрывает тот, кто остановил разговор.
+        if !for_dialog || self.st.lock().unwrap().plugin_synthesis.take().is_some() {
             sess.close();
-            return Err("Голосовой движок не открыл аудио".into());
-        };
-        let res = voice_preview::capture_phrase(&*sess, &out, trimmed, limit, cancelled, false);
-        sess.close();
+        }
         // Провайдер мог вернуть часть звука и только потом сообщить об ошибке.
         if for_dialog && sess.last_failure().is_some() {
             return Err("Голосовой движок не закончил первую реплику".into());
@@ -6518,7 +6533,7 @@ impl Engine {
         let (sess, cancel_cue) = {
             let mut st = self.st.lock().unwrap();
             let cue = allow_cue && st.claim_cancel();
-            let sess = st.live.take();
+            let sess = st.take_session();
             if st.busy || sess.is_some() {
                 st.aborted = true;
                 st.end_reason = Some(if alice { "alice" } else { "stop" });
@@ -7999,6 +8014,16 @@ mod tests {
             bio,
             raw_mic,
         )
+    }
+
+    #[test]
+    fn opening_session_can_be_cancelled_without_connecting_the_microphone() {
+        let spy = SpySession::new(std::time::Instant::now());
+        let mut st = super::St { plugin_synthesis: Some(spy.clone()), ..Default::default() };
+        assert!(st.live.is_none() && !st.holding);
+        assert!(st.take_session().is_some());
+        assert!(st.take_session().is_none());
+        assert!(spy.all_samples().is_empty());
     }
 
     #[test]
