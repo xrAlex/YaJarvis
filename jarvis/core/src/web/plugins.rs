@@ -232,7 +232,10 @@ pub async fn dialog_start_access(State(app): State<App>, Path(id): Path<String>,
     Json(req): Json<crate::plugins::dialog_access::DialogStartRequest>) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.set_dialog_start_allowed(&id, req.allowed) {
-        Ok(()) => ok(),
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_plugin_dialog(&id); }
+            ok()
+        },
         Err(reason) => bad(reason),
     }
 }
@@ -243,6 +246,7 @@ pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes)
     let on = field(&req, "on").and_then(Value::as_bool).unwrap_or(false);
     match app.plugins.set_enabled(&id, on).await {
         Ok(()) => {
+            if !on { app.engine.cancel_plugin_dialog(&id); }
             if id == "training" && !on { app.engine.set_background_training(None); }
             ok()
         },
@@ -298,6 +302,7 @@ pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response 
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
+            app.engine.cancel_plugin_dialog(&id);
             if id == "training" { app.engine.set_background_training(None); }
             if id == "vpn" { app.proxy.refresh(&app.plugins).await; }
             app.updater.invalidate();

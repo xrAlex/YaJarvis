@@ -74,6 +74,7 @@ struct DState {
     muted_at: Option<Instant>,
     dictation: bool,
     user_turns: usize,
+    plugin_user_seen: bool,
     user_finalized: bool,
     finalized_len: usize,
     tool_called_turn: i64,
@@ -102,6 +103,7 @@ pub struct UserTurnSnapshot {
 pub struct Dialog {
     journal: Arc<Journal>,
     route: String,
+    plugin_opening: bool,
     st: Mutex<DState>,
     close_requested: AtomicBool,
     close_after_reply: AtomicBool,
@@ -128,6 +130,7 @@ impl Dialog {
         Dialog {
             journal,
             route: route.into(),
+            plugin_opening: false,
             st: Mutex::new(DState { model: model.into(), last_activity: Some(Instant::now()), ..Default::default() }),
             close_requested: AtomicBool::new(false),
             close_after_reply: AtomicBool::new(false),
@@ -136,6 +139,22 @@ impl Dialog {
             stop_all_requested: AtomicBool::new(false),
             tape: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Plugin-started conversations cannot delegate until the user has spoken.
+    pub fn with_plugin_opening(mut self, plugin_opening: bool) -> Self {
+        self.plugin_opening = plugin_opening;
+        self
+    }
+
+    fn observe_plugin_user(st: &mut DState) {
+        if st.last_input.is_some() && !st.turn_user.trim().is_empty() {
+            st.plugin_user_seen = true;
+        }
+    }
+
+    pub fn can_delegate(&self) -> bool {
+        !self.plugin_opening || self.st.lock().unwrap().plugin_user_seen
     }
 
     /// Звук, который движок только что отправил модели (16 кГц) — для «Послушать» в журнале.
@@ -330,6 +349,7 @@ impl Dialog {
     }
 
     fn finish_user_fragment(&self, st: &mut DState, now: Instant) {
+        Self::observe_plugin_user(st);
         let text = st.turn_user.trim().to_string();
         let clip = self.heard_pos().map(|(tape, to)| crate::heard::Clip { tape, from: st.heard_from.min(to), to });
         self.journal.update(st.turn, |t| {
@@ -396,6 +416,7 @@ impl Dialog {
             st.finalized_len = st.turn_user.len();
         }
         st.user_finalized = true;
+        Self::observe_plugin_user(&mut st);
         if correcting {
             self.journal.update(st.turn, |t| t.text = st.turn_user.trim().to_owned());
         } else {
@@ -614,7 +635,9 @@ impl Dialog {
 
     /// Local microphone activity can arrive well before the provider's transcription.
     pub fn heard_input(&self, at: Instant) {
-        self.st.lock().unwrap().last_input = Some(at);
+        let mut st = self.st.lock().unwrap();
+        st.last_input = Some(at);
+        Self::observe_plugin_user(&mut st);
     }
 
     /// Only confirmed speech can extend a completed turn past the noise grace period.
@@ -622,6 +645,7 @@ impl Dialog {
         let mut st = self.st.lock().unwrap();
         st.last_input = Some(at);
         st.last_speech = Some(at);
+        Self::observe_plugin_user(&mut st);
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -700,6 +724,36 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_dialog_delegates_only_after_mic_input_and_user_transcript() {
+        let normal = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert!(normal.can_delegate());
+        for transcript_first in [false, true] {
+            let dialog = Dialog::new(Arc::new(Journal::default()), "test", "test")
+                .with_plugin_opening(true);
+            assert!(!dialog.can_delegate());
+            if transcript_first {
+                dialog.on_user("Привет");
+            } else {
+                dialog.heard_input(Instant::now());
+            }
+            assert!(!dialog.can_delegate());
+            if transcript_first {
+                dialog.heard_input(Instant::now());
+            } else {
+                dialog.on_user_final("Привет");
+            }
+            assert!(dialog.can_delegate());
+            dialog.provider_turn_complete();
+            assert!(dialog.can_delegate());
+        }
+        let empty = Dialog::new(Arc::new(Journal::default()), "test", "test")
+            .with_plugin_opening(true);
+        empty.heard_input(Instant::now());
+        empty.on_user_final("  ");
+        assert!(!empty.can_delegate());
+    }
 
     #[test]fn mic_catchup_keeps_soft_speech_and_the_end_of_a_pause(){
         let mut pcm=vec![0;16000*3];pcm.extend(vec![300;640]);let frame=take_mic_caught_up(&mut pcm,4800);

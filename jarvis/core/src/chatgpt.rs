@@ -107,6 +107,7 @@ pub fn valid_dot_id(id: &str) -> bool {
 }
 
 pub struct Open {
+    pub plugin_started: bool,
     pub dot_id: String,
     /// Кто говорит. Только для GPT-Live: Dot своих инструкций не принимает.
     pub speaker: Option<crate::bio::Speaker>,
@@ -135,7 +136,7 @@ impl ChatGptSession {
                 Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL)
             } else {
                 Dialog::new(o.journal.clone(), "ChatGPT Dot", "ChatGPT Dot")
-            },
+            }.with_plugin_opening(o.plugin_started),
             journal: o.journal,
             memory: o.memory,
             rt: rt.clone(),
@@ -489,6 +490,9 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let id = params.get("id").or(params.get("ID")).and_then(Value::as_str).unwrap_or("");
     let task = params.get("task").or(params.get("Task")).and_then(Value::as_str).unwrap_or("");
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
+    if !s.dialog.can_delegate() {
+        return Ok(Value::String("Человек ещё не ответил. Ничего не выполняй до его ответа.".into()));
+    }
     let brain = s.brain.clone().ok_or("brain unavailable")?;
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
@@ -846,6 +850,7 @@ mod tests {
             let s = super::ChatGptSession::open(
                 &tokio::runtime::Handle::current(),
                 super::Open {
+                    plugin_started: false,
                     dot_id: String::new(),
                     speaker: None,
                     host,
