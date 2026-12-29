@@ -61,7 +61,13 @@ jobs:
         shell: bash
         run: |
           grep -E '^test [a-zA-Z0-9_:]+ \.\.\. FAILED|^error(\[E[0-9]+\])?:|^ *--> ' "$RUNNER_TEMP/core-tests.log" | tail -n 20 >> "$GITHUB_STEP_SUMMARY" || true
-      - run: cargo test --locked --workspace --all-features
+      - name: Test workspace and count tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --all-features 2>&1 | tee "$RUNNER_TEMP/all-tests.log"
+          grep '^test result:' "$RUNNER_TEMP/core-tests.log" | head -n1 | sed 's/^/::notice title=Default core tests::/'
+          awk '/^test result:/ { p += $4; f += $6; i += $8 } END { printf "::notice title=Workspace tests::%d passed, %d failed, %d ignored\n",p,f,i }' "$RUNNER_TEMP/all-tests.log"
         working-directory: jarvis
       - run: cargo check --locked -p jarvis --no-default-features
         working-directory: jarvis
