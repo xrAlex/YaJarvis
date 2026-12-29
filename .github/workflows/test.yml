@@ -49,6 +49,18 @@ jobs:
           chmod +x /tmp/rnnt-link
           rustc --edition 2021 --target armv7-unknown-linux-gnueabihf -C linker=/tmp/rnnt-link -C opt-level=3 -C panic=abort -C strip=symbols station/rnnt.rs -o /tmp/rnnt-midi
           readelf -h /tmp/rnnt-midi | grep -q 'Machine:.*ARM'
+      - name: Core tests with default features (fork only)
+        if: github.repository == 'xrAlex/YaJarvis'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --manifest-path jarvis/Cargo.toml -p jarvis 2>&1 | tee "$RUNNER_TEMP/core-tests.log"
+          grep '^test result:' "$RUNNER_TEMP/core-tests.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report failing tests (fork only)
+        if: failure() && github.repository == 'xrAlex/YaJarvis'
+        shell: bash
+        run: |
+          grep -E '^test [a-zA-Z0-9_:]+ \.\.\. FAILED|^error(\[E[0-9]+\])?:|^ *--> ' "$RUNNER_TEMP/core-tests.log" | tail -n 20 >> "$GITHUB_STEP_SUMMARY" || true
       - run: cargo test --locked --workspace --all-features
         working-directory: jarvis
       - run: cargo check --locked -p jarvis --no-default-features
